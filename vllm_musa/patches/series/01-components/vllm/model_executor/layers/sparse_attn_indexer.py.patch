@@ -5,14 +5,14 @@ Subject: [PATCH] MUSA: adapt vllm/model_executor/layers/sparse_attn_indexer.py
 
 Musa-Series: 01-components/vllm/model_executor/layers/sparse_attn_indexer.py.patch
 ---
- .../layers/sparse_attn_indexer.py             | 2094 ++++++++++++++++-
- 1 file changed, 2038 insertions(+), 56 deletions(-)
+ .../layers/sparse_attn_indexer.py             | 2114 ++++++++++++++++-
+ 1 file changed, 2058 insertions(+), 56 deletions(-)
 
 diff --git a/vllm/model_executor/layers/sparse_attn_indexer.py b/vllm/model_executor/layers/sparse_attn_indexer.py
-index 935e4c0d2d..db493db2ac 100644
+index 935e4c0d2d..144c329abc 100644
 --- a/vllm/model_executor/layers/sparse_attn_indexer.py
 +++ b/vllm/model_executor/layers/sparse_attn_indexer.py
-@@ -2,63 +2,1927 @@
+@@ -2,63 +2,1947 @@
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
  """Custom Sparse Attention Indexer layers."""
  
@@ -1122,13 +1122,33 @@ index 935e4c0d2d..db493db2ac 100644
 +        except Exception:
 +            num_mps = 0
 +
++        schedules = getattr(chunk, "paged_mqa_schedules", None)
++        if schedules is not None:
++            if (
++                _musa_deep_gemm.__name__ != "mate.deep_gemm"
++                or get_forward_context().cudagraph_runtime_mode != CUDAGraphMode.NONE
++            ):
++                schedules = None
++            else:
++                stream = torch.musa.current_stream(q_quant.device).musa_stream
++
 +        for row_start in range(0, work_rows, materialized_chunk_rows):
 +            row_end = min(row_start + materialized_chunk_rows, work_rows)
 +            chunk_rows = row_end - row_start
 +            context_chunk = work_context_lens[row_start:row_end].contiguous()
-+            schedule_meta = _musa_deep_gemm.get_paged_mqa_logits_metadata(
-+                context_chunk, paged_block_size, num_mps
-+            )
++            schedule_meta = None
++            if schedules is not None:
++                tile = (
++                    chunk.token_start + row_start, chunk.token_start + row_end,
++                    total_seq_lens, paged_block_size, num_mps, stream,
++                )
++                schedule_meta = schedules.get(tile)
++            if schedule_meta is None:
++                schedule_meta = _musa_deep_gemm.get_paged_mqa_logits_metadata(
++                    context_chunk, paged_block_size, num_mps
++                )
++                if schedules is not None:
++                    schedules[tile] = schedule_meta
 +            logits = _musa_deep_gemm.fp8_paged_mqa_logits(
 +                work_q[row_start:row_end].unsqueeze(1).contiguous(),
 +                kv_paged,
@@ -1993,7 +2013,7 @@ index 935e4c0d2d..db493db2ac 100644
  
  # MXFP4 layout: 2 values packed per byte, ue8m0 (1-byte) scale per block of 32.
  MXFP4_BLOCK_SIZE = 32
-@@ -251,7 +2115,7 @@ def fused_indexer_q_rope_quant(
+@@ -251,7 +2135,7 @@ def fused_indexer_q_rope_quant(
      head_scale: float,
      is_neox: bool,
  ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2002,7 +2022,7 @@ index 935e4c0d2d..db493db2ac 100644
      assert q.dtype == torch.bfloat16
      assert q.shape[-1] == 128
      assert cos_sin_cache.shape[-1] == 64
-@@ -564,6 +2428,42 @@ def sparse_attn_indexer(
+@@ -564,6 +2448,42 @@ def sparse_attn_indexer(
      # fill.
      if not skip_topk_buffer_clear:
          topk_indices_buffer[: hidden_states.shape[0]] = -1
@@ -2045,7 +2065,7 @@ index 935e4c0d2d..db493db2ac 100644
      if has_prefill:
          prefill_metadata = attn_metadata_narrowed.prefill
          assert prefill_metadata is not None
-@@ -969,6 +2869,8 @@ class SparseAttnIndexer(CustomOp):
+@@ -969,6 +2889,8 @@ class SparseAttnIndexer(CustomOp):
          candidate_blocks: torch.Tensor | None = None,
          candidate_block_size: int = 0,
          candidate_write: bool = False,
@@ -2054,7 +2074,7 @@ index 935e4c0d2d..db493db2ac 100644
      ):
          super().__init__()
          self.k_cache = k_cache
-@@ -997,9 +2899,11 @@ class SparseAttnIndexer(CustomOp):
+@@ -997,9 +2919,11 @@ class SparseAttnIndexer(CustomOp):
          self._parallel_config = parallel_config
          self.dcp_world_size = parallel_config.decode_context_parallel_size
          self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
@@ -2067,7 +2087,7 @@ index 935e4c0d2d..db493db2ac 100644
          if current_platform.is_cuda() and not has_deep_gemm():
              raise RuntimeError(
                  "Sparse Attention Indexer CUDA op requires DeepGEMM support in "
-@@ -1049,7 +2953,18 @@ class SparseAttnIndexer(CustomOp):
+@@ -1049,7 +2973,18 @@ class SparseAttnIndexer(CustomOp):
          k: torch.Tensor | None,
          weights: torch.Tensor,
      ):
@@ -2087,7 +2107,7 @@ index 935e4c0d2d..db493db2ac 100644
              return self.forward_cuda(hidden_states, q_quant, k, weights)
          elif current_platform.is_rocm():
              if self.use_pcp and self.dcp_world_size > 1:
-@@ -1059,6 +2974,73 @@ class SparseAttnIndexer(CustomOp):
+@@ -1059,6 +2994,73 @@ class SparseAttnIndexer(CustomOp):
              return self.forward_hip(hidden_states, q_quant, k, weights)
          elif current_platform.is_cpu():
              return self.forward_cpu(hidden_states, q_quant, k, weights)

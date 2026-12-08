@@ -51,6 +51,10 @@ rows of fewer than 65536 keys. Only producer block top-2048 bypasses this width
 limit. Producer and consumer token top-512 use the native MUSA kernel at widths
 of 65536 or more. Windowed prefill selection keeps the MUSA kernels.
 
+Eligible GLM-5.x FP8 prefill layers reuse MATE paged MQA scoring schedules
+for the same chunk and row tile by default. To rebuild the schedule per layer,
+pass `--attention-config '{"sparse_indexer_reuse_prefill_schedule":false}'`.
+
 ## Native builds and ccache
 
 The following variables are available for native extension builds:
