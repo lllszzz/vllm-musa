@@ -46,6 +46,14 @@ map is available and no precomputed expert token metadata
 Set `--kernel-config '{"enable_moe_packed_routes": false}'` to keep the
 original permutation without disabling per-expert GEMM.
 
+## DeepSeek EAGLE draft layout
+
+`EagleDeepSeekMTPModel` expects full token rows at each draft layer. Its
+loop does not pass the sequence-parallel layout to the next layer, so do
+not stack draft layers after a sequence-parallel MoE layer. This concerns
+draft depth, not `num_speculative_tokens`. GLM-5.x DSA uses a separate MTP
+path that gathers sharded outputs.
+
 ## MoE FP8 activation quantization
 
 On eligible GLM-5.x DSA models with BF16 activations and FP8 weights, batched
