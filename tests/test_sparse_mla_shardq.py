@@ -26,6 +26,12 @@ def _offline_shardq_imports():
         patch.dict(
             sys.modules,
             {
+                "vllm.forward_context": SimpleNamespace(get_forward_context=Mock()),
+                "vllm.model_executor.models.utils": SimpleNamespace(
+                    compute_skip_topk_layers=_applied_function(
+                        "model_executor/models/utils.py", "compute_skip_topk_layers"
+                    ),
+                ),
                 "vllm.v1.attention.backends.utils": SimpleNamespace(
                     split_decodes_and_prefills=split
                 ),
@@ -197,63 +203,50 @@ def test_unshard_delegates_to_upstream(owner, workspace, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "enabled,shardq,lora,preferred,expected",
+    "enabled,shardq,lora,preferred,sp,expected",
     [
-        (None, True, None, True, True),
-        (True, True, None, True, True),
-        (False, True, None, True, False),
-        (True, False, None, True, False),
-        (True, True, object(), True, False),
-        (True, True, None, False, False),
+        (None, True, None, True, False, True),
+        (True, True, None, True, False, True),
+        (False, True, None, True, False, False),
+        (True, False, None, True, False, False),
+        (True, True, object(), True, False, False),
+        (True, True, None, False, False, False),
+        (True, True, None, True, True, False),
     ],
 )
 def test_projection_group_binding(
-    monkeypatch, enabled, shardq, lora, preferred, expected
+    monkeypatch, enabled, shardq, lora, preferred, sp, expected
 ):
     from vllm.config.attention import AttentionConfig
 
-    from vllm_musa import optimization_contract
+    from vllm_musa.v1.attention.ops import shardq as musa_shardq
 
-    monkeypatch.setattr(optimization_contract, "prefers_feature", lambda *_: preferred)
+    monkeypatch.setattr(musa_shardq, "prefers_feature", lambda *_: preferred)
     options = {} if enabled is None else {"sparse_mla_qkv_a_row_split": enabled}
     config = SimpleNamespace(
         attention_config=AttentionConfig(**options),
         lora_config=lora,
     )
     get_group = Mock()
-    init = _applied_function(
-        "model_executor/layers/mla.py",
-        "__init__",
-        owner="MultiHeadLatentAttentionWrapper",
-        super=object,
-        MLAAttention=Mock(return_value=SimpleNamespace(use_shardq=shardq)),
-        current_platform=SimpleNamespace(device_type="musa"),
-        get_current_vllm_config=lambda: config,
-        get_tp_group=get_group,
-    )
-    layer = SimpleNamespace()
-    init(layer, 6144, 8, 1.0, 128, 64, 128, 2048, 512, Mock(indexer=None))
+    monkeypatch.setattr(musa_shardq, "get_tp_group", get_group)
+    layer = _dsv32_attention(config, use_shardq=shardq, sp=sp)
     assert layer.projection_group is (get_group.return_value if expected else None)
     assert get_group.call_count == int(expected)
 
 
 @pytest.fixture
-def projection_setup():
+def projection_setup(monkeypatch):
+    from vllm_musa.v1.attention.ops import shardq
+
     context = SimpleNamespace(attn_metadata={})
-    project = _applied_function(
-        "model_executor/layers/mla.py",
-        "_project_prefill_rows",
-        owner="MultiHeadLatentAttentionWrapper",
-        get_forward_context=lambda: context,
-    )
+    monkeypatch.setattr(shardq, "get_forward_context", lambda: context)
     layer = SimpleNamespace(
-        mla_attn=SimpleNamespace(layer_name="layer"),
         projection_group=SimpleNamespace(
             world_size=8, rank_in_group=0, all_gather=Mock()
         ),
         fused_qkv_a_proj=lambda data: (data,),
     )
-    return project, layer, context
+    return shardq.project_prefill_rows, layer, context
 
 
 @pytest.mark.parametrize("rows", [4096, 8192, 13120, 16384])
@@ -268,7 +261,7 @@ def test_prefill_projection_restores_rank_order(projection_setup, rows):
     group.all_gather.return_value = expected
     for rank in range(group.world_size):
         group.rank_in_group = rank
-        assert project(layer, hidden) is expected
+        assert project(layer.fused_qkv_a_proj, hidden, "layer", group) is expected
     parts = [call.args[0] for call in group.all_gather.call_args_list]
     assert torch.equal(torch.cat(parts), expected)
     assert all(part.size(0) == rows // group.world_size for part in parts)
@@ -297,7 +290,10 @@ def test_prefill_projection_falls_back_to_full_rows(
         )
         context.attn_metadata["layer"] = SimpleNamespace(shardq=plan)
     hidden = torch.arange(rows).view(-1, 1)
-    assert project(layer, hidden) is hidden
+    assert (
+        project(layer.fused_qkv_a_proj, hidden, "layer", layer.projection_group)
+        is hidden
+    )
     layer.projection_group.all_gather.assert_not_called()
 
 
@@ -353,6 +349,49 @@ def _applied_function(
     module.body.append(node)
     exec(compile(module, str(source), "exec"), bindings)
     return bindings[name]
+
+
+@pytest.mark.parametrize("mode", ["sparse", "dense", "shared", "mtp_reuse"])
+def test_dsv32_musa_indexer_dispatch(mode):
+    indexer_op = Mock()
+    layer = SimpleNamespace(
+        layer_name="layer",
+        indexer=None if mode == "shared" else SimpleNamespace(indexer_op=indexer_op),
+        skip_topk=mode == "mtp_reuse",
+        impl=Mock(),
+        _dense_mha_metadata_layer_name="layer",
+    )
+    run = _applied_function(
+        "models/deepseek_v32/attention.py",
+        "_sparse_indexer_and_attn",
+        owner="DeepseekV32Attention",
+        current_platform=SimpleNamespace(is_musa=lambda: True),
+        get_attention_context=lambda _: (None, None, None, None),
+        get_forward_context=lambda: SimpleNamespace(cudagraph_runtime_mode=None),
+        should_skip_indexer_scoring=lambda *_: mode == "dense",
+    )
+    q, index_q, weights = object(), object(), object()
+    run(
+        layer,
+        positions=None,
+        q_c=q,
+        q_nope=None,
+        q_pe=None,
+        index_q_fp8=index_q,
+        index_k=None,
+        index_weights_out=weights,
+        kv_c=None,
+        k_pe=None,
+        ql_nope=None,
+        mqa_q=None,
+        output=Mock(),
+        layer_name=layer.layer_name,
+    )
+    if mode == "sparse":
+        indexer_op.assert_called_once_with(q, index_q, None, weights)
+    else:
+        indexer_op.assert_not_called()
+    layer.impl.record_logical_topk_ready.assert_called_once_with()
 
 
 @pytest.mark.parametrize("direct_v_up", [True, False])
@@ -826,10 +865,11 @@ def test_scorer_consumes_builder_indices(backend, decodes):
     ],
 )
 @pytest.mark.parametrize("enabled", [True, False])
-def test_pp_shared_cut_roles(cut, readers, producer, enabled):
-    from vllm.sequence import IntermediateTensors
+def test_pp_shared_cut_roles(cut, readers, producer, enabled, monkeypatch):
+    from itertools import islice
 
-    model_file = "model_executor/models/deepseek_v2.py"
+    from vllm_musa.v1.attention.ops import shardq
+
     names = [f"layer.{index}" for index in range(6)]
     layers = [
         SimpleNamespace(
@@ -847,64 +887,47 @@ def test_pp_shared_cut_roles(cut, readers, producer, enabled):
             index_topk=2048,
             indexer_types=["full", "full", "shared", "shared", "full", "shared"],
         ),
-        layers=[
-            SimpleNamespace(
-                self_attn=SimpleNamespace(mla_attn=SimpleNamespace(mla_attn=mla))
-            )
-            for mla in layers
-        ],
-        _pp_buffers={"topk_indices": torch.empty(0, 2048, dtype=torch.int32)},
+        layers=[SimpleNamespace(self_attn=mla) for mla in layers],
     )
-    model = SimpleNamespace(model=backbone)
-    export = Mock()
-    platform = SimpleNamespace(device_type="musa")
-    configure = _applied_function(
-        model_file,
-        "_configure_pp_topk_sharing",
-        owner="GlmMoeDsaForCausalLM",
-        current_platform=platform,
-        compute_skip_topk_layers=_applied_function(
-            "model_executor/models/utils.py", "compute_skip_topk_layers"
-        ),
-    )
-    model._configure_pp_topk_sharing = configure.__get__(model)
-    initialize = _applied_function(
-        model_file,
-        "__init__",
-        owner="GlmMoeDsaForCausalLM",
-        super=lambda: Mock(),
-    )
-    for obj, field, value in [
-        (backbone, "_pp_buffers", {}),
-        (platform, "device_type", "cuda"),
-    ]:
-        with patch.object(obj, field, value):
-            initialize(model, vllm_config=None)
-            assert model._pp_topk_producer is None
-            assert not any(mla.impl.reads_full_topk for mla in layers)
-    initialize(model, vllm_config=None)
+    outgoing = shardq.configure_pp_topk_sharing(backbone)
     if not enabled:
         readers, producer = set(), None
     assert {
         index for index, mla in enumerate(layers) if mla.impl.reads_full_topk
     } == readers
-    compact = object()
-    result = IntermediateTensors({"topk_indices": compact, "hidden_states": object()})
+    assert outgoing == (None if producer is None else names[producer])
     forward = _applied_function(
-        model_file,
+        "models/deepseek_v32/nvidia/model.py",
         "forward",
-        owner="GlmMoeDsaForCausalLM",
-        IntermediateTensors=IntermediateTensors,
-        super=lambda: SimpleNamespace(forward=lambda *_: result),
+        owner="DeepseekV32Model",
+        get_pp_group=lambda: SimpleNamespace(is_first_rank=True, is_last_rank=False),
+        tensor_model_parallel_all_reduce=lambda hidden: hidden,
+        IntermediateTensors=dict,
+        islice=islice,
     )
-    assert model._pp_topk_producer == (None if producer is None else names[producer])
-    model._export_pp_topk = export
-    assert forward(model, None, None) is result
+    compact = torch.zeros(1, 2048, dtype=torch.int32)
+    model = SimpleNamespace(
+        use_sequence_parallel=False,
+        use_residual_sequence_parallel=False,
+        aux_hidden_state_layers=(),
+        start_layer=0,
+        end_layer=1,
+        layers=[lambda pos, h, residual, attn_in: (h, torch.zeros_like(h))],
+        pp_buffers={"topk_indices": compact},
+        _pp_topk_producer=outgoing,
+        _maybe_add_hidden_state=lambda *args, **kwargs: None,
+        pack_local_aux_hidden_states=lambda aux_hidden_states: {},
+    )
+    export = Mock()
+    monkeypatch.setattr(shardq, "export_pp_topk", export)
+    result = forward(model, None, torch.arange(1), inputs_embeds=torch.ones(1))
     if producer is None:
         export.assert_not_called()
-        assert result["topk_indices"] is compact
+        assert result["topk_indices"].data_ptr() == compact.data_ptr()
     else:
-        export.assert_called_once_with(compact)
+        export.assert_called_once()
+        assert export.call_args.args[0] == names[producer]
+        assert export.call_args.args[1].data_ptr() == compact.data_ptr()
         assert result["topk_indices"] is export.return_value
 
 
@@ -957,66 +980,102 @@ def test_pp_topk_metadata_only_for_receiving_group(
         assert owner_metadata.pp_topk_rows is None
 
 
-@pytest.mark.parametrize(
-    "device,is_v32,is_mtp,preferred,expected",
-    [
-        ("musa", True, False, True, True),
-        ("musa", True, False, False, False),
-        ("musa", True, True, True, False),
-        ("musa", False, False, True, False),
-        ("cuda", True, False, False, True),
-    ],
-)
-def test_shardq_model_eligibility(device, is_v32, is_mtp, preferred, expected):
-    from vllm_musa.optimization_contract import OptimizationFeature
+def _dsv32_attention(
+    engine,
+    *,
+    use_shardq=True,
+    device="musa",
+    layer_id=38,
+    dcp=1,
+    preferred=True,
+    sp=False,
+):
+    from vllm_musa.v1.attention.ops.shardq import prefill_projection_group
 
-    config = SimpleNamespace(
-        rms_norm_eps=1e-6, rope_parameters={"rope_type": "default"}, num_hidden_layers=1
+    class Layer(SimpleNamespace):
+        indexer_cls = Mock()
+
+    layer = Layer(
+        use_pcp=False, supports_dense_mha_prefill=False, kv_cache_dtype="auto"
     )
-    if is_v32:
-        config.index_topk = 2048
-    engine = SimpleNamespace(parallel_config=SimpleNamespace(dcp_q_replicate=False))
-    wrapper = Mock()
+
+    def initialize_backend(**kwargs):
+        layer.use_shardq = use_shardq and kwargs["shardq_eligible"]
+
+    engine.cache_config = engine.quant_config = None
+    engine.parallel_config = SimpleNamespace(
+        decode_context_parallel_size=dcp,
+        pipeline_parallel_size=2,
+        use_sequence_parallel_moe=sp,
+    )
+    config = SimpleNamespace(
+        hidden_size=6144,
+        num_attention_heads=64,
+        qk_nope_head_dim=192,
+        qk_rope_head_dim=64,
+        v_head_dim=256,
+        q_lora_rank=2048,
+        kv_lora_rank=512,
+        rms_norm_eps=1e-5,
+        rope_parameters={"rope_type": "default"},
+        num_hidden_layers=78,
+        index_topk=2048,
+        index_topk_freq=4,
+        index_skip_topk_offset=3,
+    )
     initialize = _applied_function(
-        "model_executor/models/deepseek_v2.py",
+        "models/deepseek_v32/attention.py",
         "__init__",
-        owner="DeepseekV2MLAAttention",
-        current_platform=SimpleNamespace(device_type=device),
-        get_tensor_model_parallel_world_size=lambda: 1,
-        compute_skip_topk_layers=lambda _: set(),
-        extract_layer_index=lambda _: int(is_mtp),
-        envs=SimpleNamespace(is_set=lambda _: False),
-        super=lambda: Mock(),
+        owner="DeepseekV32Attention",
+        current_platform=SimpleNamespace(
+            is_musa=lambda: device == "musa",
+            is_cuda=lambda: device == "cuda",
+            is_cuda_alike=lambda: True,
+        ),
+        get_tensor_model_parallel_world_size=lambda: 8,
+        compute_skip_topk_layers=_applied_function(
+            "model_executor/models/utils.py", "compute_skip_topk_layers"
+        ),
+        extract_layer_index=lambda _: layer_id,
+        prefill_projection_group=prefill_projection_group,
+        is_quantized_kv_cache=lambda _: False,
+        super=lambda: SimpleNamespace(__init__=initialize_backend),
         DeepSeekV2FusedQkvAProjLinear=Mock(),
         ColumnParallelLinear=Mock(),
         RowParallelLinear=Mock(),
         RMSNorm=Mock(),
         get_rope=Mock(),
-        Indexer=Mock(),
-        MLAModules=Mock(),
-        MultiHeadLatentAttentionWrapper=wrapper,
     )
     with patch(
         "vllm_musa.optimization_contract.prefers_feature", return_value=preferred
-    ) as prefer:
-        initialize(
-            SimpleNamespace(),
-            engine,
-            config,
-            16,
-            1,
-            8,
-            8,
-            8,
-            8,
-            8,
-            cache_config=object(),
-        )
-    assert wrapper.call_args.kwargs["shardq_eligible"] is expected
-    if device == "musa" and is_v32 and not is_mtp:
-        prefer.assert_called_once_with(engine, OptimizationFeature.SPARSE_MLA_SHARD_Q)
-    else:
-        prefer.assert_not_called()
+    ):
+        initialize(layer, engine, config, f"model.layers.{layer_id}.self_attn")
+    return layer
+
+
+@pytest.mark.parametrize(
+    "device,layer_id,dcp,preferred,expected",
+    [
+        ("musa", 38, 1, True, True),
+        ("musa", 38, 1, False, False),
+        ("musa", 78, 1, True, False),
+        ("musa", 39, 2, True, False),
+        ("musa", 39, 1, True, True),
+        ("cuda", 38, 1, False, True),
+    ],
+)
+def test_shardq_model_eligibility(device, layer_id, dcp, preferred, expected):
+    engine = SimpleNamespace(
+        attention_config=SimpleNamespace(
+            sparse_mla_qkv_a_row_split=False, sparse_mla_shard_q_mode="default"
+        ),
+        lora_config=None,
+    )
+    layer = _dsv32_attention(
+        engine, device=device, layer_id=layer_id, dcp=dcp, preferred=preferred
+    )
+    assert layer.use_shardq is expected
+    assert (layer.indexer is None) == (layer_id == 39)
 
 
 @pytest.mark.parametrize("requested", [False, True])
@@ -1210,11 +1269,10 @@ def _pp_rank_transfer(rank, rendezvous, tp_size):
         shardq.get_tp_group = lambda: tp
         backend = "v1/attention/backends/mla/flashmla_sparse.py"
         context = SimpleNamespace(attn_metadata=None)
-        model = SimpleNamespace(_pp_topk_producer="producer")
         export = _applied_function(
-            "model_executor/models/deepseek_v2.py",
-            "_export_pp_topk",
-            owner="GlmMoeDsaForCausalLM",
+            "v1/attention/ops/shardq.py",
+            "export_pp_topk",
+            package="vllm_musa",
             torch=torch,
             get_tp_group=lambda: tp,
             get_forward_context=lambda: context,
@@ -1284,7 +1342,7 @@ def _pp_rank_transfer(rank, rendezvous, tp_size):
                 if rows == 1:
                     metadata = None
                 context.attn_metadata = [metadata] if padding else metadata
-                exported = export(model, compact)
+                exported = export("producer", compact)
                 assert torch.equal(exported, expected)
                 with patch.object(dist, "isend", wraps=dist.isend) as posted:
                     pp.send_tensor_dict(

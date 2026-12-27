@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: musa <musa@local>
+Date: Sat, 10 Oct 2026 03:42:53 +0000
+Subject: [PATCH] MUSA: adapt vllm/models/deepseek_v32/nvidia/model.py
+
+Musa-Series: 02-models/vllm/models/deepseek_v32/nvidia/model.py.patch
+---
+ vllm/models/deepseek_v32/nvidia/model.py | 19 +++++++++++++------
+ 1 file changed, 13 insertions(+), 6 deletions(-)
+
+diff --git a/vllm/models/deepseek_v32/nvidia/model.py b/vllm/models/deepseek_v32/nvidia/model.py
+index 03d2776f80..f29c98126e 100644
+--- a/vllm/models/deepseek_v32/nvidia/model.py
++++ b/vllm/models/deepseek_v32/nvidia/model.py
+@@ -172,6 +172,7 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
+ 
+ class DeepseekV32Model(torch.nn.Module):
+     fall_back_to_pt_during_load = False
++    _pp_topk_producer: str | None = None
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+         super().__init__()
+@@ -249,6 +250,10 @@ class DeepseekV32Model(torch.nn.Module):
+         self.pp_buffers = pp_topk_buffers(
+             config, self.topk_indices_buffer, range(config.num_hidden_layers)
+         )
++        if current_platform.is_musa() and self.pp_buffers:
++            from vllm_musa.v1.attention.ops.shardq import configure_pp_topk_sharing
++
++            self._pp_topk_producer = configure_pp_topk_sharing(self)
+         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+             ["hidden_states"],
+             config.hidden_size,
+@@ -336,12 +341,14 @@ class DeepseekV32Model(torch.nn.Module):
+                 hidden_states = residual + tensor_model_parallel_all_reduce(
+                     hidden_states
+                 )
+-            return IntermediateTensors(
+-                {
+-                    "hidden_states": hidden_states,
+-                    **{k: v[:full_num_tokens] for k, v in self.pp_buffers.items()},
+-                }
+-            )
++            buffers = {k: v[:full_num_tokens] for k, v in self.pp_buffers.items()}
++            if self._pp_topk_producer is not None:
++                from vllm_musa.v1.attention.ops.shardq import export_pp_topk
++
++                buffers["topk_indices"] = export_pp_topk(
++                    self._pp_topk_producer, buffers["topk_indices"]
++                )
++            return IntermediateTensors({"hidden_states": hidden_states, **buffers})
+ 
+         if use_sequence_parallel:
+             hidden_states, _ = self.norm(hidden_states, residual)

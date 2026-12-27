@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: musa <musa@local>
+Date: Sat, 10 Oct 2026 03:42:53 +0000
+Subject: [PATCH] MUSA: adapt vllm/models/deepseek_v32/attention.py
+
+Musa-Series: 02-models/vllm/models/deepseek_v32/attention.py.patch
+---
+ vllm/models/deepseek_v32/attention.py | 85 ++++++++++++++++++++++-----
+ 1 file changed, 71 insertions(+), 14 deletions(-)
+
+diff --git a/vllm/models/deepseek_v32/attention.py b/vllm/models/deepseek_v32/attention.py
+index d4b7ea2a77..3712e6b257 100644
+--- a/vllm/models/deepseek_v32/attention.py
++++ b/vllm/models/deepseek_v32/attention.py
+@@ -28,6 +28,7 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
+     SparseAttnIndexer,
+     fuse_indexer_wk_weights_proj,
+     init_indexer_wk_weights_proj,
++    should_skip_indexer_scoring,
+     sparse_attn_indexer,
+ )
+ from vllm.model_executor.models.deepseek_v2 import (
+@@ -47,9 +48,18 @@ from vllm.v1.attention.ops.pcp import (
+     finalize_mla_pcp_decode,
+     maybe_gather_mla_latent_cache_inputs,
+ )
+-from vllm.v1.attention.ops.shardq import shard_q, unshard_out
++from vllm.v1.attention.ops.shardq import shard_q
+ from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+ 
++if current_platform.is_musa():
++    from vllm_musa.v1.attention.ops.shardq import (
++        prefill_projection_group,
++        project_prefill_rows,
++        unshard_out,
++    )
++else:
++    from vllm.v1.attention.ops.shardq import unshard_out
++
+ if TYPE_CHECKING:
+     from vllm.model_executor.layers.attention.mla_attention import MLACommonMetadata
+     from vllm.v1.attention.backends.mla.index_group import (
+@@ -119,6 +129,12 @@ class DeepseekV32Indexer(nn.Module):
+             self.max_model_len,
+             self.max_total_seq_len,
+             self.topk_indices_buffer,
++            # fused_norm_rope writes index K directly unless PCP gathers it.
++            skip_k_cache_insert=(
++                current_platform.is_musa()
++                and vllm_config.parallel_config.prefill_context_parallel_size == 1
++            ),
++            use_musa_native_indexer=current_platform.is_musa(),
+         )
+ 
+     def process_weights_after_loading(self) -> None:
+@@ -198,6 +214,22 @@ class DeepseekV32Attention(MLAAttention):
+                 prefix=f"{prefix}.indexer",
+             )
+ 
++        # MTP reuses fixed Top-K slots across draft steps. Under DCP only the
++        # indexer layers gather MLA context, so shared Top-K keeps the DCP path.
++        shardq_eligible = not is_mtp_layer and (
++            vllm_config.parallel_config.decode_context_parallel_size == 1
++            or not skip_topk_layers
++        )
++        if shardq_eligible and current_platform.is_musa():
++            from vllm_musa.optimization_contract import (
++                OptimizationFeature,
++                prefers_feature,
++            )
++
++            shardq_eligible = prefers_feature(
++                vllm_config, OptimizationFeature.SPARSE_MLA_SHARD_Q
++            )
++
+         super().__init__(
+             num_heads=num_local_heads,
+             scale=scaling,
+@@ -215,23 +247,24 @@ class DeepseekV32Attention(MLAAttention):
+             topk_indices_buffer=topk_indices_buffer,
+             index_group_builder=index_group_builder,
+             attn_backend=attn_backend,
+-            # MTP draft steps reuse each token slot's top-k, which ShardQ's
+-            # compact per-rank layout would break. Under DCP only indexer layers
+-            # gather their MLA context, so shared-top-k models keep the DCP path.
+-            shardq_eligible=not is_mtp_layer
+-            and (
+-                vllm_config.parallel_config.decode_context_parallel_size == 1
+-                or not skip_topk_layers
+-            ),
++            shardq_eligible=shardq_eligible,
+         )
+ 
+         parallel_config = vllm_config.parallel_config
+         self.sequence_parallel_moe = (
+-            current_platform.is_cuda() and parallel_config.use_sequence_parallel_moe
+-        )
++            current_platform.is_cuda() or current_platform.is_musa()
++        ) and parallel_config.use_sequence_parallel_moe
++        self.projection_group = None
++        if (
++            current_platform.is_musa()
++            and self.use_shardq
++            and not self.sequence_parallel_moe
++        ):
++            self.projection_group = prefill_projection_group(vllm_config)
+         self.num_local_heads = num_local_heads
+         self.use_sp_shardq = (
+-            self.use_shardq
++            current_platform.is_cuda()
++            and self.use_shardq
+             and vllm_config.attention_config.sparse_mla_shard_q_mode == "fuse_sp"
+             and self.sequence_parallel_moe
+             and parallel_config.pipeline_parallel_size == 1
+@@ -349,7 +382,18 @@ class DeepseekV32Attention(MLAAttention):
+         if sequence_parallel:
+             positions = sp_shard(positions)
+         # Captured: A-projections (+ indexer A-GEMM on indexer layers).
+-        qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
++        if (
++            self.projection_group is not None
++            and hidden_states.shape[0] == full_num_tokens
++        ):
++            qkv_lora = project_prefill_rows(
++                self.fused_qkv_a_proj,
++                hidden_states,
++                self.layer_name,
++                self.projection_group,
++            )
++        else:
++            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+         if self.indexer is not None and not self.skip_topk:
+             kw = self.indexer.wk_weights_proj(hidden_states)[0]
+         else:
+@@ -565,7 +609,20 @@ class DeepseekV32Attention(MLAAttention):
+         )
+         shardq = getattr(attn_metadata, "shardq", None)
+         sequence_parallel = shardq is not None and shardq.sequence_parallel
+-        if self.indexer is not None and not self.skip_topk:
++        if (
++            self.indexer is not None
++            and not self.skip_topk
++            and current_platform.is_musa()
++        ):
++            assert index_q_fp8 is not None and index_weights_out is not None
++            if (
++                not self._dense_mha_metadata_layer_name
++                or not should_skip_indexer_scoring(
++                    attn_metadata, get_forward_context().cudagraph_runtime_mode
++                )
++            ):
++                self.indexer.indexer_op(q_c, index_q_fp8, index_k, index_weights_out)
++        elif self.indexer is not None and not self.skip_topk:
+             assert index_q_fp8 is not None
+             assert index_weights_out is not None
+             if self.use_pcp:

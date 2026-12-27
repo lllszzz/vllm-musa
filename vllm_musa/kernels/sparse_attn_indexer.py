@@ -1406,8 +1406,7 @@ def _musa_sparse_indexer_logits(
     k: torch.Tensor,
     weights: torch.Tensor,
 ) -> torch.Tensor:
-    # q is FP8-dequantized without an explicit q scale; the FP8 q scale is
-    # already folded into weights by fused_indexer_q_rope_quant.
+    # The indexer folds the FP8 query scale into weights before scoring.
     per_head = torch.einsum("h d, n d -> h n", q.to(torch.float32), k)
     per_head = per_head.clamp_min(0.0)
     return (per_head * weights.to(torch.float32).unsqueeze(-1)).sum(dim=0)
