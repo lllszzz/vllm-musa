@@ -19,7 +19,7 @@ is pre-patched.
   Author headers are normalized to the synthetic
   `musa <musa@local>` identity.
 
-Currently **194 patches**, plus **4 upstream entries** in `upstream/`.
+Currently **195 patches**, plus **4 upstream entries** in `upstream/`.
 Graph capture and graph-memory profiling switch the caching allocator to
 ordinary segments, because expandable segments cannot grow during stream
 capture, and replay the full allocator config so other allocator knobs are
@@ -119,6 +119,13 @@ The DeepSeek-OCR entry
 during model initialization on MUSA when `mm_encoder_attn_backend` is unset.
 Explicit user choices remain authoritative; the platform selector and other
 models retain their existing behavior.
+The DeepSeek-V4 o_proj entry
+`0195-MUSA-support-BF16-DeepSeek-V4-wo_a-in-o_proj.patch` dispatches on the
+`wo_a` weight dtype: FP8 weights keep the quantized einsum path while BF16
+weights skip FP8 quantization, using a torch inverse-RoPE fallback plus grouped
+BF16 bmm so converted checkpoints without `weight_scale_inv` can serve. It
+backports the `use_fp8` / `quantize` interface from upstream vLLM PR #56228
+(`9b959b86`).
 The series contains
 MUSA source edits against the immutable vLLM commit recorded as `VLLM_COMMIT`
 in `third_party/PINS` (release label `v0.28.0`), applied at build. Runtime

@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: musa <musa@local>
+Date: Mon, 28 Dec 2026 16:12:47 +0800
+Subject: [PATCH] MUSA: support BF16 DeepSeek-V4 wo_a in o_proj
+
+Backport the wo_a dtype dispatch and the fused_inv_rope_fp8_quant quantize toggle from upstream vLLM PR #56228 (9b959b86). FP8 wo_a keeps the existing MUSA FP8 einsum path; BF16 wo_a skips FP8 quantization and uses a torch inverse-RoPE fallback plus grouped BF16 bmm, so converted checkpoints without weight_scale_inv can serve.
+---
+ .../common/ops/fused_inv_rope_fp8_quant.py    | 23 +++++-
+ vllm/models/deepseek_v4/nvidia/ops/o_proj.py  | 74 ++++++++++++-------
+ 2 files changed, 68 insertions(+), 29 deletions(-)
+
+diff --git a/vllm/models/deepseek_v4/common/ops/fused_inv_rope_fp8_quant.py b/vllm/models/deepseek_v4/common/ops/fused_inv_rope_fp8_quant.py
+index f09055e1ff..51822a2fbe 100644
+--- a/vllm/models/deepseek_v4/common/ops/fused_inv_rope_fp8_quant.py
++++ b/vllm/models/deepseek_v4/common/ops/fused_inv_rope_fp8_quant.py
+@@ -166,6 +166,7 @@ def fused_inv_rope_fp8_quant(
+     rope_dim: int = 64,
+     quant_group_size: int = 128,
+     tma_aligned_scales: bool = False,
++    quantize: bool = True,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Fused inverse RoPE + block-scaled FP8 quantization.
+ 
+@@ -180,11 +181,29 @@ def fused_inv_rope_fp8_quant(
+         quant_group_size: FP8 quantization block size (default 128).
+         tma_aligned_scales: Output INT32 packed UE8M0 for SM100 (True)
+                             or FP32 for SM90 (False).
++        quantize: Quantize the rotated output to FP8 and return its scales.
+ 
+     Returns:
+-        o_fp8: [T, G, D] float8_e4m3fn, strides (D, T*D, 1).
+-        o_scale: Pre-transformed scale tensor for fp8_einsum.
++        o_fp8: [T, G, D] float8_e4m3fn (or o.dtype when quantize=False).
++        o_scale: Pre-transformed scale tensor for fp8_einsum; empty when
++            quantization is disabled.
+     """
++    if not quantize:
++        # BF16 wo_a fallback: inverse RoPE only, no FP8 quantization or scale.
++        from vllm_musa.deepseek_v4_jit.inv_rope_bf16 import inv_rope_bf16
++
++        out = inv_rope_bf16(
++            o,
++            positions,
++            cos_sin_cache,
++            n_groups=n_groups,
++            heads_per_group=heads_per_group,
++            nope_dim=nope_dim,
++            rope_dim=rope_dim,
++        )
++        scale_dtype = torch.int32 if tma_aligned_scales else torch.float32
++        return out, torch.empty(0, dtype=scale_dtype, device=o.device)
++
+     if _musa_deepseek_v4_is_musa_tensor(o):
+         from vllm_musa import _custom_ops as _musa_custom_ops
+ 
+diff --git a/vllm/models/deepseek_v4/nvidia/ops/o_proj.py b/vllm/models/deepseek_v4/nvidia/ops/o_proj.py
+index 70cc2052b0..b963700f2c 100644
+--- a/vllm/models/deepseek_v4/nvidia/ops/o_proj.py
++++ b/vllm/models/deepseek_v4/nvidia/ops/o_proj.py
+@@ -40,12 +40,13 @@ def deep_gemm_fp8_o_proj(
+     einsum_recipe: tuple[int, int, int],
+     tma_aligned_scales: bool,
+ ) -> torch.Tensor:
+-    """O projection: inverse RoPE + FP8 quant + einsum + wo_b.
++    """O projection: inverse RoPE + grouped wo_a (FP8 or BF16) + wo_b.
+ 
+     Shared by the FlashMLA and FlashInfer CUDA backends. ``einsum_recipe`` /
+     ``tma_aligned_scales`` come from ``compute_fp8_einsum_recipe``.
+     """
+-    o_fp8, o_scale = fused_inv_rope_fp8_quant(
++    use_fp8 = wo_a.weight.dtype == torch.float8_e4m3fn
++    o_proj_input, o_scale = fused_inv_rope_fp8_quant(
+         o,
+         positions,
+         cos_sin_cache,
+@@ -54,40 +55,59 @@ def deep_gemm_fp8_o_proj(
+         nope_dim=nope_dim,
+         rope_dim=rope_dim,
+         tma_aligned_scales=tma_aligned_scales,
++        quantize=use_fp8,
+     )
+     z = torch.empty(
+         (o.shape[0], n_groups, o_lora_rank),
+         device=o.device,
+         dtype=torch.bfloat16,
+     )
+-    weight_scale = (
+-        wo_a.weight_scale if hasattr(wo_a, "weight_scale") else wo_a.weight_scale_inv
+-    )
+-    if current_platform.is_musa():
+-        # MUSA: mate's fp8_einsum rejects the 2D o_proj weight that upstream
+-        # passes; the MUSA provider normalizes it to the grouped 3D layout.
+-        from vllm_musa.deepseek_v4_jit.fp8_einsum import (
+-            try_musa_deepseek_v4_fp8_einsum,
++    if use_fp8:
++        weight_scale = (
++            wo_a.weight_scale
++            if hasattr(wo_a, "weight_scale")
++            else wo_a.weight_scale_inv
+         )
++        if current_platform.is_musa():
++            # MUSA: mate's fp8_einsum rejects the 2D o_proj weight that upstream
++            # passes; the MUSA provider normalizes it to the grouped 3D layout.
++            from vllm_musa.deepseek_v4_jit.fp8_einsum import (
++                try_musa_deepseek_v4_fp8_einsum,
++            )
+ 
+-        handled, reason = try_musa_deepseek_v4_fp8_einsum(
+-            o_fp8,
+-            o_scale,
+-            wo_a.weight,
+-            weight_scale,
+-            z,
+-            "bhr,hdr->bhd",
+-        )
+-        if not handled:
+-            raise RuntimeError(
+-                f"MUSA DeepSeek-V4 o_proj fp8_einsum unsupported: {reason}"
++            handled, reason = try_musa_deepseek_v4_fp8_einsum(
++                o_proj_input,
++                o_scale,
++                wo_a.weight,
++                weight_scale,
++                z,
++                "bhr,hdr->bhd",
++            )
++            if not handled:
++                raise RuntimeError(
++                    f"MUSA DeepSeek-V4 o_proj fp8_einsum unsupported: {reason}"
++                )
++        else:
++            fp8_einsum(
++                "bhr,hdr->bhd",
++                (o_proj_input, o_scale),
++                (wo_a.weight, weight_scale),
++                z,
++                recipe=einsum_recipe,
+             )
+     else:
+-        fp8_einsum(
+-            "bhr,hdr->bhd",
+-            (o_fp8, o_scale),
+-            (wo_a.weight, weight_scale),
+-            z,
+-            recipe=einsum_recipe,
++        grouped_weight = wo_a.weight.view(n_groups, o_lora_rank, -1)
++        # Keep the bmm output contiguous for torch_musa; upstream writes into
++        # z.transpose(0, 1) directly.
++        z_grouped = torch.empty(
++            (n_groups, o.shape[0], o_lora_rank),
++            device=o.device,
++            dtype=torch.bfloat16,
++        )
++        torch.bmm(
++            o_proj_input.transpose(0, 1),
++            grouped_weight.transpose(1, 2),
++            out=z_grouped,
+         )
++        z = z_grouped.transpose(0, 1)
+     return wo_b(z.flatten(1))
