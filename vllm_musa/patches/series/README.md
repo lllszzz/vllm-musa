@@ -19,7 +19,7 @@ is pre-patched.
   Author headers are normalized to the synthetic
   `musa <musa@local>` identity.
 
-Currently **196 patches**, plus **4 upstream entries** in `upstream/`.
+Currently **197 patches**, plus **4 upstream entries** in `upstream/`.
 Graph capture and graph-memory profiling switch the caching allocator to
 ordinary segments, because expandable segments cannot grow during stream
 capture, and replay the full allocator config so other allocator knobs are
@@ -131,6 +131,10 @@ The DeepSeek-V4 hash-MoE DP-EP entry
 `input_ids` through `dispatch_router_logits(extra_tensors=...)` (and PCP
 `all_gather`) so the hash topk kernel, which indexes `input_ids` by row over the
 gathered `router_logits`, does not read out of bounds after DP dispatch.
+The MUSA pynccl entry `0197-MUSA-load-MCCL-as-the-pynccl-library.patch` makes
+`find_nccl_library()` return `libmccl.so.2` on MUSA, so `PyNcclCommunicator`
+comes up instead of disabling itself and `all_gatherv`/`reduce_scatterv` work
+without `VLLM_NCCL_SO_PATH`.
 The series contains
 MUSA source edits against the immutable vLLM commit recorded as `VLLM_COMMIT`
 in `third_party/PINS` (release label `v0.28.0`), applied at build. Runtime
