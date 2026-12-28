@@ -19,7 +19,7 @@ is pre-patched.
   Author headers are normalized to the synthetic
   `musa <musa@local>` identity.
 
-Currently **199 patches**, plus **4 upstream entries** in `upstream/`.
+Currently **200 patches**, plus **4 upstream entries** in `upstream/`.
 Graph capture and graph-memory profiling switch the caching allocator to
 ordinary segments, because expandable segments cannot grow during stream
 capture, and replay the full allocator config so other allocator knobs are
@@ -140,6 +140,9 @@ and `0199-MUSA-avoid-MCCL-groups-in-DP-EP-all2all-collectives.patch` make
 `current_stream()` follow `torch_musa.set_stream` so pynccl collectives stay in
 the captured graph stream, and avoid MCCL groups in DP-EP all2all by padding
 uneven `all_gatherv` / `reduce_scatterv` into one collective.
+The MoE top-k entry `0200-MUSA-load-the-MoE-top-k-gating-rows-element-by-eleme.patch`
+backports the v0.32 0180 workaround: mcc miscompiles the vectorized gating row
+loads for 320/384/448 experts, so load the row element by element on MUSA.
 The series contains
 MUSA source edits against the immutable vLLM commit recorded as `VLLM_COMMIT`
 in `third_party/PINS` (release label `v0.28.0`), applied at build. Runtime
