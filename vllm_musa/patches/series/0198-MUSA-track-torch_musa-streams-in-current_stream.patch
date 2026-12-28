@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: musa <musa@local>
+Date: Mon, 28 Dec 2026 23:40:09 +0800
+Subject: [PATCH] MUSA: track torch_musa streams in current_stream
+
+torch_musa stream contexts and graph capture switch streams through torch_musa.set_stream, which bypasses the patched torch.cuda.set_stream, so vLLM's current_stream() did not follow them and pynccl collectives escaped the capture stream. Wrap torch_musa.set_stream alongside torch.cuda.set_stream.
+---
+ vllm/utils/torch_utils.py | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/vllm/utils/torch_utils.py b/vllm/utils/torch_utils.py
+index 1da1a89401..189dcc11c5 100644
+--- a/vllm/utils/torch_utils.py
++++ b/vllm/utils/torch_utils.py
+@@ -771,6 +771,24 @@ def _patched_set_stream(stream: torch.cuda.Stream) -> None:
+ torch.cuda.set_stream = _patched_set_stream
+ 
+ 
++def _track_musa_set_stream() -> None:
++    # MUSA: torch_musa's stream contexts and graphs switch streams through
++    # torch_musa.set_stream, which bypasses the patched torch.cuda.set_stream.
++    import torch_musa
++
++    if getattr(torch_musa.set_stream, "_vllm_tracks_stream", False):
++        return
++    musa_set_stream = torch_musa.set_stream
++
++    def set_stream(stream: torch.cuda.Stream) -> None:
++        _current_stream_tls.value = stream
++        musa_set_stream(stream)
++
++    set_stream._vllm_tracks_stream = True  # type: ignore[attr-defined]
++    torch_musa.set_stream = set_stream
++    torch.cuda.set_stream = set_stream
++
++
+ class _StreamPlaceholder:
+     def __init__(self):
+         self.synchronize = lambda: None
+@@ -807,6 +825,8 @@ def current_stream() -> torch.cuda.Stream:
+         else:
+             current_stream = current_platform.current_stream
+             if current_stream is not None:
++                if current_platform.device_type == "musa":
++                    _track_musa_set_stream()
+                 _current_stream_tls.value = current_stream()
+             else:
+                 raise ValueError(

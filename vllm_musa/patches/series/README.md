@@ -19,7 +19,7 @@ is pre-patched.
   Author headers are normalized to the synthetic
   `musa <musa@local>` identity.
 
-Currently **197 patches**, plus **4 upstream entries** in `upstream/`.
+Currently **199 patches**, plus **4 upstream entries** in `upstream/`.
 Graph capture and graph-memory profiling switch the caching allocator to
 ordinary segments, because expandable segments cannot grow during stream
 capture, and replay the full allocator config so other allocator knobs are
@@ -135,6 +135,11 @@ The MUSA pynccl entry `0197-MUSA-load-MCCL-as-the-pynccl-library.patch` makes
 `find_nccl_library()` return `libmccl.so.2` on MUSA, so `PyNcclCommunicator`
 comes up instead of disabling itself and `all_gatherv`/`reduce_scatterv` work
 without `VLLM_NCCL_SO_PATH`.
+The MUSA stream/graph entries `0198-MUSA-track-torch_musa-streams-in-current_stream.patch`
+and `0199-MUSA-avoid-MCCL-groups-in-DP-EP-all2all-collectives.patch` make
+`current_stream()` follow `torch_musa.set_stream` so pynccl collectives stay in
+the captured graph stream, and avoid MCCL groups in DP-EP all2all by padding
+uneven `all_gatherv` / `reduce_scatterv` into one collective.
 The series contains
 MUSA source edits against the immutable vLLM commit recorded as `VLLM_COMMIT`
 in `third_party/PINS` (release label `v0.28.0`), applied at build. Runtime
