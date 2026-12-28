@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: musa <musa@local>
+Date: Mon, 28 Dec 2026 22:28:19 +0800
+Subject: [PATCH] MUSA: gather input_ids for hash MoE in DP-EP dispatch
+
+With --all2all-backend allgather_reducescatter, _maybe_dispatch all-gathers hidden_states and router_logits across DP ranks, so router_logits has dp_size * T rows while input_ids stays T rows. The hash topk kernel (topk_hash_softplus_sqrt) indexes input_ids by row and reads out of bounds, faulting with MUSA illegal memory access. Pass input_ids through dispatch_router_logits extra_tensors (and PCP all_gather) so the gathered rows keep their token ids.
+---
+ .../layers/fused_moe/runner/moe_runner.py     | 21 ++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+index aaf9ba6142..3c34e0b4fc 100644
+--- a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
++++ b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+@@ -782,19 +782,27 @@ class MoERunner(MoERunnerInterface):
+         self,
+         hidden_states: torch.Tensor,
+         router_logits: torch.Tensor,
+-    ) -> tuple[torch.Tensor, torch.Tensor]:
++        input_ids: torch.Tensor | None = None,
++    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+         # For naive dispatch/combine Dp/Ep, dispatch the hidden states and
+         # router logits to all experts.
+         # NOTE: this will be removed once all kernels are migrated into the
+         # MoEKernel framework.
+         if self.do_naive_dispatch_combine:
++            extra_tensors = [input_ids] if input_ids is not None else None
+             result = get_ep_group().dispatch_router_logits(
+                 hidden_states,
+                 router_logits,
+                 self.moe_config.is_sequence_parallel,
++                extra_tensors=extra_tensors,
+             )
+-            assert len(result) == 2
+-            hidden_states, router_logits = result
++            if extra_tensors is None:
++                assert len(result) == 2
++                hidden_states, router_logits = result
++            else:
++                assert len(result) == 3
++                hidden_states, router_logits, extra = result
++                input_ids = extra[0]
+ 
+         if (
+             self.moe_config.pcp_size > 1
+@@ -802,8 +810,10 @@ class MoERunner(MoERunnerInterface):
+         ):
+             hidden_states = get_pcp_group().all_gather(hidden_states, dim=0)
+             router_logits = get_pcp_group().all_gather(router_logits, dim=0)
++            if input_ids is not None:
++                input_ids = get_pcp_group().all_gather(input_ids, dim=0)
+ 
+-        return hidden_states, router_logits
++        return hidden_states, router_logits, input_ids
+ 
+     def _maybe_combine(
+         self,
+@@ -866,9 +876,10 @@ class MoERunner(MoERunnerInterface):
+             # TODO(bnell): parts of the dispatch/combine steps will go away once
+             # #32567 lands and the remaining kernels are made MKs.  The PCP
+             # code will probably remain
+-            hidden_states, router_logits = self._maybe_dispatch(
++            hidden_states, router_logits, input_ids = self._maybe_dispatch(
+                 hidden_states,
+                 router_logits,
++                input_ids,
+             )
+ 
+             shared_output, hidden_states = self._apply_quant_method(

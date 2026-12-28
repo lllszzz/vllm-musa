@@ -19,7 +19,7 @@ is pre-patched.
   Author headers are normalized to the synthetic
   `musa <musa@local>` identity.
 
-Currently **195 patches**, plus **4 upstream entries** in `upstream/`.
+Currently **196 patches**, plus **4 upstream entries** in `upstream/`.
 Graph capture and graph-memory profiling switch the caching allocator to
 ordinary segments, because expandable segments cannot grow during stream
 capture, and replay the full allocator config so other allocator knobs are
@@ -126,6 +126,11 @@ weights skip FP8 quantization, using a torch inverse-RoPE fallback plus grouped
 BF16 bmm so converted checkpoints without `weight_scale_inv` can serve. It
 backports the `use_fp8` / `quantize` interface from upstream vLLM PR #56228
 (`9b959b86`).
+The DeepSeek-V4 hash-MoE DP-EP entry
+`0196-MUSA-gather-input_ids-for-hash-MoE-in-DP-EP-dispatch.patch` passes
+`input_ids` through `dispatch_router_logits(extra_tensors=...)` (and PCP
+`all_gather`) so the hash topk kernel, which indexes `input_ids` by row over the
+gathered `router_logits`, does not read out of bounds after DP dispatch.
 The series contains
 MUSA source edits against the immutable vLLM commit recorded as `VLLM_COMMIT`
 in `third_party/PINS` (release label `v0.28.0`), applied at build. Runtime
