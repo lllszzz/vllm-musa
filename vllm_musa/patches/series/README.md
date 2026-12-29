@@ -19,7 +19,7 @@ is pre-patched.
   Author headers are normalized to the synthetic
   `musa <musa@local>` identity.
 
-Currently **194 patches**, plus **4 upstream entries** in `upstream/`.
+Currently **201 patches**, plus **4 upstream entries** in `upstream/`.
 Graph capture and graph-memory profiling switch the caching allocator to
 ordinary segments, because expandable segments cannot grow during stream
 capture, and replay the full allocator config so other allocator knobs are
@@ -119,6 +119,30 @@ The DeepSeek-OCR entry
 during model initialization on MUSA when `mm_encoder_attn_backend` is unset.
 Explicit user choices remain authoritative; the platform selector and other
 models retain their existing behavior.
+The DeepSeek-V4 o_proj entry
+`0195-MUSA-support-BF16-DeepSeek-V4-wo_a-in-o_proj.patch` dispatches on the
+`wo_a` weight dtype: FP8 weights keep the quantized einsum path while BF16
+weights skip FP8 quantization, using a torch inverse-RoPE fallback plus grouped
+BF16 bmm so converted checkpoints without `weight_scale_inv` can serve. It
+backports the `use_fp8` / `quantize` interface from upstream vLLM PR #56228
+(`9b959b86`).
+The DeepSeek-V4 hash-MoE DP-EP entry
+`0196-MUSA-gather-input_ids-for-hash-MoE-in-DP-EP-dispatch.patch` passes
+`input_ids` through `dispatch_router_logits(extra_tensors=...)` (and PCP
+`all_gather`) so the hash topk kernel, which indexes `input_ids` by row over the
+gathered `router_logits`, does not read out of bounds after DP dispatch.
+The MUSA pynccl entry `0197-MUSA-load-MCCL-as-the-pynccl-library.patch` makes
+`find_nccl_library()` return `libmccl.so.2` on MUSA, so `PyNcclCommunicator`
+comes up instead of disabling itself and `all_gatherv`/`reduce_scatterv` work
+without `VLLM_NCCL_SO_PATH`.
+The MUSA stream/graph entries `0198-MUSA-track-torch_musa-streams-in-current_stream.patch`
+and `0199-MUSA-avoid-MCCL-groups-in-DP-EP-all2all-collectives.patch` make
+`current_stream()` follow `torch_musa.set_stream` so pynccl collectives stay in
+the captured graph stream, and avoid MCCL groups in DP-EP all2all by padding
+uneven `all_gatherv` / `reduce_scatterv` into one collective.
+The MoE top-k entry `0200-MUSA-load-the-MoE-top-k-gating-rows-element-by-eleme.patch`
+backports the v0.32 0180 workaround: mcc miscompiles the vectorized gating row
+loads for 320/384/448 experts, so load the row element by element on MUSA.
 The series contains
 MUSA source edits against the immutable vLLM commit recorded as `VLLM_COMMIT`
 in `third_party/PINS` (release label `v0.28.0`), applied at build. Runtime
