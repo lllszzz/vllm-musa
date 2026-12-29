@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: musa <musa@local>
+Date: Mon, 29 Dec 2026 14:23:00 +0800
+Subject: [PATCH] MUSA: use dim-0 collectives for sequence parallel
+
+MUSA JIT custom_all_gather concatenates the last dimension and has no dim argument, so it is not a valid sequence-parallel gather. DeepSeek-V4 SP must follow the DeepSeek-V2 path and use tensor_model_parallel_all_gather(x, 0). The MUSA communicator also has no custom_reduce_scatter.
+---
+ vllm/models/common/ops/sequence_parallel.py | 8 ++------
+ 1 file changed, 2 insertions(+), 6 deletions(-)
+
+diff --git a/vllm/models/common/ops/sequence_parallel.py b/vllm/models/common/ops/sequence_parallel.py
+index 1111111111..2222222222 100644
+--- a/vllm/models/common/ops/sequence_parallel.py
++++ b/vllm/models/common/ops/sequence_parallel.py
+@@ -21,9 +21,7 @@ def _custom_collective(name: str, x: torch.Tensor) -> torch.Tensor | None:
+ 
+ 
+ def sp_all_gather(x: torch.Tensor) -> torch.Tensor:
+-    output = _custom_collective("custom_all_gather", x)
+-    if output is not None:
+-        return output
++    # MUSA custom_all_gather concatenates the last dim; SP gathers tokens.
+     return tensor_model_parallel_all_gather(x, 0)
+ 
+ 
+@@ -33,9 +31,7 @@ def sp_reduce_scatter(x: torch.Tensor) -> torch.Tensor:
+     sp_pad = (-x.shape[0]) % tp_size
+     if sp_pad > 0:
+         x = torch.nn.functional.pad(x, (0, 0, 0, sp_pad))
+-    output = _custom_collective("custom_reduce_scatter", x)
+-    if output is not None:
+-        return output
++    # MUSA JIT communicator has no custom_reduce_scatter.
+     return tensor_model_parallel_reduce_scatter(x, 0)
+ 
+ 
