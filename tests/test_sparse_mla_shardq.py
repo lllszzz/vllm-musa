@@ -1057,7 +1057,9 @@ def _dsv32_attention(
     "device,layer_id,dcp,preferred,expected",
     [
         ("musa", 38, 1, True, True),
-        ("musa", 38, 1, False, False),
+        # MUSA follows the upstream ShardQ eligibility rule; the optimization
+        # contract no longer gates ShardQ on this layer.
+        ("musa", 38, 1, False, True),
         ("musa", 78, 1, True, False),
         ("musa", 39, 2, True, False),
         ("musa", 39, 1, True, True),
