@@ -5,11 +5,11 @@ Subject: [PATCH] MUSA: adapt vllm/models/deepseek_v32/attention.py
 
 Musa-Series: 02-models/vllm/models/deepseek_v32/attention.py.patch
 ---
- vllm/models/deepseek_v32/attention.py | 85 ++++++++++++++++++++++-----
- 1 file changed, 71 insertions(+), 14 deletions(-)
+ vllm/models/deepseek_v32/attention.py | 60 +++++++++++++++++++++++++++++++----
+ 1 file changed, 54 insertions(+), 6 deletions(-)
 
 diff --git a/vllm/models/deepseek_v32/attention.py b/vllm/models/deepseek_v32/attention.py
-index d4b7ea2a77..3712e6b257 100644
+index d4b7ea2a77..190c616c65 100644
 --- a/vllm/models/deepseek_v32/attention.py
 +++ b/vllm/models/deepseek_v32/attention.py
 @@ -28,6 +28,7 @@ from vllm.model_executor.layers.sparse_attn_indexer import (
@@ -53,43 +53,7 @@ index d4b7ea2a77..3712e6b257 100644
          )
  
      def process_weights_after_loading(self) -> None:
-@@ -198,6 +214,22 @@ class DeepseekV32Attention(MLAAttention):
-                 prefix=f"{prefix}.indexer",
-             )
- 
-+        # MTP reuses fixed Top-K slots across draft steps. Under DCP only the
-+        # indexer layers gather MLA context, so shared Top-K keeps the DCP path.
-+        shardq_eligible = not is_mtp_layer and (
-+            vllm_config.parallel_config.decode_context_parallel_size == 1
-+            or not skip_topk_layers
-+        )
-+        if shardq_eligible and current_platform.is_musa():
-+            from vllm_musa.optimization_contract import (
-+                OptimizationFeature,
-+                prefers_feature,
-+            )
-+
-+            shardq_eligible = prefers_feature(
-+                vllm_config, OptimizationFeature.SPARSE_MLA_SHARD_Q
-+            )
-+
-         super().__init__(
-             num_heads=num_local_heads,
-             scale=scaling,
-@@ -215,23 +247,24 @@ class DeepseekV32Attention(MLAAttention):
-             topk_indices_buffer=topk_indices_buffer,
-             index_group_builder=index_group_builder,
-             attn_backend=attn_backend,
--            # MTP draft steps reuse each token slot's top-k, which ShardQ's
--            # compact per-rank layout would break. Under DCP only indexer layers
--            # gather their MLA context, so shared-top-k models keep the DCP path.
--            shardq_eligible=not is_mtp_layer
--            and (
--                vllm_config.parallel_config.decode_context_parallel_size == 1
--                or not skip_topk_layers
--            ),
-+            shardq_eligible=shardq_eligible,
-         )
+@@ -227,11 +243,19 @@ class DeepseekV32Attention(MLAAttention):
  
          parallel_config = vllm_config.parallel_config
          self.sequence_parallel_moe = (
@@ -112,7 +76,7 @@ index d4b7ea2a77..3712e6b257 100644
              and vllm_config.attention_config.sparse_mla_shard_q_mode == "fuse_sp"
              and self.sequence_parallel_moe
              and parallel_config.pipeline_parallel_size == 1
-@@ -349,7 +382,18 @@ class DeepseekV32Attention(MLAAttention):
+@@ -349,7 +373,18 @@ class DeepseekV32Attention(MLAAttention):
          if sequence_parallel:
              positions = sp_shard(positions)
          # Captured: A-projections (+ indexer A-GEMM on indexer layers).
@@ -132,7 +96,7 @@ index d4b7ea2a77..3712e6b257 100644
          if self.indexer is not None and not self.skip_topk:
              kw = self.indexer.wk_weights_proj(hidden_states)[0]
          else:
-@@ -565,7 +609,20 @@ class DeepseekV32Attention(MLAAttention):
+@@ -565,7 +600,20 @@ class DeepseekV32Attention(MLAAttention):
          )
          shardq = getattr(attn_metadata, "shardq", None)
          sequence_parallel = shardq is not None and shardq.sequence_parallel
