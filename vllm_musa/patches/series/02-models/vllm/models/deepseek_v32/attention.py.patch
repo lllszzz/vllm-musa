@@ -5,7 +5,7 @@ Subject: [PATCH] MUSA: adapt vllm/models/deepseek_v32/attention.py
 
 Musa-Series: 02-models/vllm/models/deepseek_v32/attention.py.patch
 ---
- vllm/models/deepseek_v32/attention.py | 60 +++++++++++++++++++++++++++++++----
+ vllm/models/deepseek_v32/attention.py | 60 ++++++++++++++++++++++++---
  1 file changed, 54 insertions(+), 6 deletions(-)
 
 diff --git a/vllm/models/deepseek_v32/attention.py b/vllm/models/deepseek_v32/attention.py
